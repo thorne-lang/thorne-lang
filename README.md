@@ -1,7 +1,7 @@
 # Thorne Language
 
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue?logo=cplusplus)
-![LLVM](https://img.shields.io/badge/LLVM-native%20code-orange?logo=llvm)
+![LLVM](https://img.shields.io/badge/LLVM-Native%20code-orange?logo=llvm)
 ![License](https://img.shields.io/badge/License-BSD%203--Clause-green)
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen)
 ![Platform](https://img.shields.io/badge/Platform-Cross--Platform-lightgrey)
