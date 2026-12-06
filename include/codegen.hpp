@@ -38,7 +38,9 @@ private:
     // --- Expressions ---
 
 public:
-    explicit Codegen(const std::string& module_name = "main_module");
+    explicit Codegen(const std::string& module_name = "main_module")
+        : module(std::make_unique<llvm::Module>(module_name, context)),
+          builder(context) {}
 
     void generate(const ast::Program& program);
     void print_ir() const;
