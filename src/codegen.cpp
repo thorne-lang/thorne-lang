@@ -15,7 +15,8 @@ using std::move;
 using std::get_if;
 
 namespace lang {
-    
+static bool has_terminator(llvm::BasicBlock* bb) { return bb && !bb->empty() && bb->back().isTerminator(); }
+
 // --- Scope & Type Helpers ---
 void Codegen::enter_scope() {
     locals.emplace_back();
@@ -54,7 +55,7 @@ llvm::Type* Codegen::to_llvm_type(const ast::Type& type) {
         case Ref:       return llvm::PointerType::getUnqual(context);
         
         case Array:
-            return llvm::ArrayType::get(to_llvm_type(type->inner), type->array_size);
+                        return llvm::ArrayType::get(to_llvm_type(type->inner), type->array_size);
         case Custom: {
             if(enum_values.count(type->name)) {
                 return builder.getInt64Ty();
@@ -62,7 +63,7 @@ llvm::Type* Codegen::to_llvm_type(const ast::Type& type) {
             auto it = struct_types.find(type->name);
             return it != struct_types.end() ? it->second : builder.getVoidTy();
         }
-        case Func: return llvm::PointerType::getUnqual(context);
+        case Func:      return llvm::PointerType::getUnqual(context);
 
         default:        return builder.getVoidTy();
     }
@@ -219,7 +220,7 @@ void Codegen::gen_func(const ast::FuncDecl& func) {
 
     gen_block(func.body, false);
 
-    if(!builder.GetInsertBlock()->getTerminator()) {
+    if(!has_terminator(builder.GetInsertBlock())) {
         if(llvm_func->getReturnType()->isVoidTy()) {
             builder.CreateRetVoid();
         } else {
@@ -307,7 +308,7 @@ void Codegen::gen_block(const ast::BlockStmt& block, bool create_scope) {
     if(create_scope) enter_scope();
     for(const auto& stmt : block.stmts) {
         auto* bb = builder.GetInsertBlock();
-        if(!bb || bb->getTerminator()) break;
+        if(!bb || has_terminator(bb)) break;
         if(stmt) gen_stmt(*stmt);
     }
     if(create_scope) exit_scope();
@@ -410,7 +411,7 @@ void Codegen::gen_if(const ast::IfStmt& stmt) {
     // Then branch
     builder.SetInsertPoint(then_bb);
     gen_block(stmt.then_branch, true);
-    if(!builder.GetInsertBlock()->getTerminator()) {
+    if(!has_terminator(builder.GetInsertBlock())) {
         builder.CreateBr(merge_bb);
     }
 
@@ -418,7 +419,7 @@ void Codegen::gen_if(const ast::IfStmt& stmt) {
     if(else_bb) {
         builder.SetInsertPoint(else_bb);
         gen_stmt(*stmt.else_branch);
-        if(!builder.GetInsertBlock()->getTerminator()) {
+        if(!has_terminator(builder.GetInsertBlock())) {
             builder.CreateBr(merge_bb);
         }
     }
@@ -443,7 +444,7 @@ void Codegen::gen_while(const ast::WhileStmt& stmt) {
     loop_stack.push_back({cond_bb, end_bb});
     gen_block(stmt.body, true);
     loop_stack.pop_back();
-    if(!builder.GetInsertBlock()->getTerminator()) {
+    if(!has_terminator(builder.GetInsertBlock())) {
         builder.CreateBr(cond_bb);
     }
 
@@ -483,7 +484,7 @@ void Codegen::gen_for(const ast::ForStmt& stmt) {
     loop_stack.push_back({step_bb, end_bb});
     gen_block(stmt.body, true);
     loop_stack.pop_back();
-    if(!builder.GetInsertBlock()->getTerminator()) {
+    if(!has_terminator(builder.GetInsertBlock())) {
         builder.CreateBr(step_bb);
     }
 
@@ -508,7 +509,7 @@ void Codegen::gen_loop(const ast::LoopStmt& stmt) {
     loop_stack.push_back({body_bb, end_bb});
     gen_block(stmt.body, true);
     loop_stack.pop_back();
-    if(!builder.GetInsertBlock()->getTerminator()) {
+    if(!has_terminator(builder.GetInsertBlock())) {
         builder.CreateBr(body_bb);
     }
 
@@ -555,7 +556,7 @@ void Codegen::gen_switch(const ast::SwitchStmt& stmt) {
     for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
         builder.SetInsertPoint(case_bbs[i]);
         gen_block(stmt.cases[i].body, true);
-        if(!builder.GetInsertBlock()->getTerminator()) {
+        if(!has_terminator(builder.GetInsertBlock())) {
             builder.CreateBr(merge_bb);
         }
     }
@@ -1173,3 +1174,4 @@ bool Codegen::write_ir_to_file(const string& filename) const {
 }
 
 }
+
