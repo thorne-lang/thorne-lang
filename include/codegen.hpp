@@ -28,6 +28,7 @@ private:
         std::string mangled_name;
         std::vector<bool> ref_params;
         std::vector<const ast::Expr*> default_inits;
+        bool const_receiver = false;
         llvm::Type* sret_type = nullptr; // Non-null when extern "C" returns struct > 8 bytes on Win64
     };
 
@@ -58,6 +59,9 @@ private:
     llvm::Type* to_llvm_type(const ast::Type& type);
     llvm::AllocaInst* create_entry_alloca(llvm::Function* func, const std::string& name, llvm::Type* type);
     llvm::Value* get_lvalue_ptr(const ast::Expr& expr);
+    llvm::Value* coerce_value(llvm::Value* value, llvm::Type* type, SourceLocation loc);
+    llvm::Value* checked_array_element(llvm::Value* array, llvm::Value* index, const ast::Type& type);
+    llvm::Value* gen_logical(const ast::BinaryExpr& expr, llvm::Value* lhs);
     llvm::Type* get_win64_sret_type(const ast::FuncDecl& func);
 
     // --- Declarations & Statements ---
@@ -99,6 +103,7 @@ public:
           builder(context) {}
 
     void generate(const ast::Program& program, const std::vector<const ast::Program*>& imports = {});
+    llvm::Module& ir_module() { return *module; }
     void print_ir() const;
     bool write_ir_to_file(const std::string& filename) const;
     std::unique_ptr<llvm::Module> take_module() { return std::move(module); }

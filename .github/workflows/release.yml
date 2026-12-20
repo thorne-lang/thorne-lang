@@ -1,12 +1,13 @@
-name: Build & Publish Release
+name: Build, test and package
 
 on:
+  pull_request:
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -16,19 +17,25 @@ jobs:
         include:
           - os: windows-latest
             name: win64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             name: linux
-          - os: macos-latest
+          - os: macos-15
             name: macos
 
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
 
       - name: Setup MSYS2 MinGW64 (Windows)
         if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           path-type: inherit
@@ -38,7 +45,6 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-llvm
-            mingw-w64-x86_64-lld
 
       - name: Install Inno Setup (Windows)
         if: runner.os == 'Windows'
@@ -51,42 +57,69 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build llvm-dev lld liblld-dev zlib1g-dev
+          sudo apt-get install -y cmake ninja-build llvm-19-dev zlib1g-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja llvm lld
+        run: brew install llvm@22
 
       - name: Install VS Code extension dependencies
         working-directory: vscode-ext
-        run: npm install
+        run: npm ci
+
+      - name: Test extension
+        working-directory: vscode-ext
+        run: npm test
 
       - name: Configure & Release (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
+          set -euo pipefail
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_MINGW_DIRECT_LLVM=ON
           cmake -P release.cmake
+          node tests/smoke.cjs compiler dist/thorne/bin/thc.exe --installed
 
       - name: Configure & Release (Linux)
         if: runner.os == 'Linux'
         run: |
-          LLVM_CMAKE_DIR=$(llvm-config --cmakedir)
+          LLVM_CMAKE_DIR=$(llvm-config-19 --cmakedir)
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_MINGW_DIRECT_LLVM=OFF -DLLVM_DIR="$LLVM_CMAKE_DIR"
           cmake -P release.cmake
 
       - name: Configure & Release (macOS)
         if: runner.os == 'macOS'
         run: |
-          BREW_PREFIX=$(brew --prefix)
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_MINGW_DIRECT_LLVM=OFF \
-            -DLLVM_DIR="$BREW_PREFIX/opt/llvm/lib/cmake/llvm" \
-            -DLLD_DIR="$BREW_PREFIX/opt/lld/lib/cmake/lld"
+          test "$(uname -m)" = arm64
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DLLVM_DIR="$(brew --prefix llvm@22)/lib/cmake/llvm"
           cmake -P release.cmake
 
+      - name: Verify native Linux archive after extraction
+        if: runner.os == 'Linux'
+        env:
+          THORNE_LLVM_OPT: opt-19
+        run: |
+          package="$(mktemp -d)"
+          trap 'rm -rf -- "$package"' EXIT
+          tar -xzf dist/Thorne-*-linux.tar.gz -C "$package"
+          test -s "$package/THIRD_PARTY_NOTICES"
+          node tests/smoke.cjs compiler "$package/bin/thc" --installed
+
+      - name: Verify native macOS archive after relocation
+        if: runner.os == 'macOS'
+        run: |
+          package="$(mktemp -d)"
+          trap 'rm -rf -- "$package"' EXIT
+          tar -xzf dist/Thorne-*-macos.tar.gz -C "$package"
+          node tests/smoke.cjs macos-package "$package"
+
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
+          if-no-files-found: error
           name: dist-${{ matrix.name }}
           path: |
             dist/*.zip
@@ -94,15 +127,18 @@ jobs:
             dist/*.exe
 
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: artifacts/*

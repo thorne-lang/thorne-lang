@@ -1,21 +1,8 @@
-extern "C" func clock() i32;
-extern "C" func Sleep(i32 ms);
+load _platform;
 
 namespace time {
-    // Elapsed seconds since process start
-    func now() float {
-        return (float)clock() / 1000.0;
-    }
-
-    // Elapsed milliseconds since process start
-    func now_ms() int {
-        return (int)clock();
-    }
-
-    // Sleep for milliseconds
-    func sleep_ms(int ms) {
-        if ms > 0 {
-            Sleep((i32)ms);
-        }
-    }
+    // Monotonic time from an unspecified epoch; subtract two samples to time an interval.
+    func now() float { return (float)thorne_platform::now_ms() / 1000.0; }
+    func now_ms() int { return thorne_platform::now_ms(); }
+    func sleep_ms(int ms) { thorne_platform::sleep_ms(ms); }
 }

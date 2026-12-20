@@ -1,0 +1,9 @@
+load "posix.th";
+extern "C" func __errno_location() *i32;
+
+namespace thorne_platform {
+    func now_ms() int { return thorne_posix::monotonic_ms(1); } // CLOCK_MONOTONIC
+    func sleep_ms(int ms) { thorne_posix::sleep_ms(ms, __errno_location()); }
+    func seek(*void stream, int offset, i32 origin) i32 { return fseek(stream, offset, origin); }
+    func tell(*void stream) int { return ftell(stream); }
+}

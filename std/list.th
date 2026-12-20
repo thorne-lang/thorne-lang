@@ -1,4 +1,12 @@
 load mem;
+extern "C" func abort();
+
+// List operations with no valid result fail before touching storage.
+namespace list_detail {
+    func check_index(int index, int len) {
+        if index < 0 || index >= len { abort(); }
+    }
+}
 
 struct List<T> {
     *T data;
@@ -19,17 +27,28 @@ extend<T> [T; N] {
 
 extend<T> List<T> {
     func reserve(int min_cap) {
+        if min_cap < 0 { abort(); }
         if min_cap <= self.cap {
             return;
         }
         let int new_cap = 8;
         if self.cap > 0 {
-            new_cap = self.cap * 2;
+            new_cap = min_cap;
+            if self.cap <= 4611686018427387903 { new_cap = self.cap * 2; }
         }
         if new_cap < min_cap {
             new_cap = min_cap;
         }
-        let *T new_data = (*T)mem::alloc(sizeof(T) * new_cap);
+        let int elem_bytes = sizeof(T);
+        let int bytes = 1;
+        if elem_bytes > 0 {
+            let int limit = 9223372036854775807 / elem_bytes;
+            if min_cap > limit { abort(); }
+            if new_cap > limit { new_cap = min_cap; }
+            bytes = elem_bytes * new_cap;
+        }
+        let *T new_data = (*T)mem::alloc(bytes);
+        if new_data == null { abort(); }
         for i in 0..self.len {
             new_data[i] = self.data[i];
         }
@@ -41,6 +60,7 @@ extend<T> List<T> {
     }
 
     func push(T item) {
+        if self.len == 9223372036854775807 { abort(); }
         if self.len >= self.cap {
             self.reserve(self.len + 1);
         }
@@ -49,23 +69,28 @@ extend<T> List<T> {
     }
 
     func pop() T {
+        if self.len <= 0 { abort(); }
         self.len -= 1;
         return self.data[self.len];
     }
 
     const func get(int idx) T {
+        list_detail::check_index(idx, self.len);
         return self.data[idx];
     }
 
     func set(int idx, T val) {
+        list_detail::check_index(idx, self.len);
         self.data[idx] = val;
     }
 
     const func first() T {
+        if self.len <= 0 { abort(); }
         return self.data[0];
     }
 
     const func last() T {
+        if self.len <= 0 { abort(); }
         return self.data[self.len - 1];
     }
 
@@ -96,6 +121,7 @@ extend<T> List<T> {
     }
 
     func remove_at(int idx) T {
+        list_detail::check_index(idx, self.len);
         let T removed = self.data[idx];
         for i in idx..(self.len - 1) {
             self.data[i] = self.data[i + 1];

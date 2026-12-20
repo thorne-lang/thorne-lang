@@ -5,7 +5,10 @@
 #include <sstream>
 #include <system_error>
 
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/ADT/SmallString.h>
 #include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -35,28 +38,6 @@ using std::optional;
 using std::string_view;
 
 #include <llvm/Config/llvm-config.h>
-#if defined(LANG_HAS_LLD) && !defined(__APPLE__) && (LLVM_VERSION_MAJOR < 22)
-    #include <llvm/ADT/ArrayRef.h>
-    #include <llvm/Support/raw_ostream.h>
-    #if __has_include(<lld/Common/Driver.h>)
-        #include <lld/Common/Driver.h>
-    #else
-        namespace lld {
-            struct CommonLinkerContext { static void destroy(); };
-            struct Result { int retCode; bool canRunAgain; };
-            namespace mingw {
-                bool link(llvm::ArrayRef<const char*> args, llvm::raw_ostream& out, llvm::raw_ostream& err, bool exitEarly, bool disableOutput);
-            }
-            namespace coff {
-                Result link(llvm::ArrayRef<const char*> args, llvm::raw_ostream& out, llvm::raw_ostream& err, bool exitEarly, bool disableOutput);
-            }
-            namespace elf {
-                Result link(llvm::ArrayRef<const char*> args, llvm::raw_ostream& out, llvm::raw_ostream& err, bool exitEarly, bool disableOutput);
-            }
-        }
-    #endif
-#endif
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -118,6 +99,16 @@ fs::path Driver::resolve_load_path(
     }
 
     string rel = load.target;
+    // The std FFI shim follows the same host target used for native code generation.
+    if(rel == "_platform") {
+#if defined(_WIN32)
+        rel = "platform/windows.th";
+#elif defined(__APPLE__)
+        rel = "platform/macos.th";
+#else
+        rel = "platform/linux.th";
+#endif
+    }
     if(!fs::path(rel).has_extension()) {
         rel += ".th";
     }
@@ -196,44 +187,58 @@ bool Driver::load_module_recursive(
     return true;
 }
 
-bool Driver::emit_object_file(llvm::Module& module, const fs::path& obj_path, bool optimize) {
-    llvm::InitializeNativeTarget();
-    llvm::InitializeNativeTargetAsmPrinter();
-    llvm::InitializeNativeTargetAsmParser();
-
-    string triple_str = llvm::sys::getDefaultTargetTriple();
-
-#ifdef _WIN32
-    llvm::Triple host_triple(triple_str);
-    if(!host_triple.isOSWindows()) {
-        triple_str = "x86_64-w64-windows-gnu";
+namespace {
+std::unique_ptr<llvm::TargetMachine> native_target(DiagnosticEngine& diagnostics) {
+    if(llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter() ||
+       llvm::InitializeNativeTargetAsmParser()) {
+        diagnostics.report(Stage::Codegen, {0, 0}, "Could not initialize the native LLVM target");
+        return {};
     }
+    const llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    std::string error;
+#if LLVM_VERSION_MAJOR >= 21
+    const auto& target_id = triple;
+#else
+    const auto& target_id = triple.str();
 #endif
-
-    llvm::Triple triple(triple_str);
-    module.setTargetTriple(triple);
-
-    string error;
-    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, error);
+    const auto* target = llvm::TargetRegistry::lookupTarget(target_id, error);
     if(!target) {
-        diagnostics.report(Stage::Codegen, {0, 0}, "Target lookup failed: " + error, Severity::Error);
-        return false;
+        diagnostics.report(Stage::Codegen, {0, 0}, "Target lookup failed: " + error);
+        return {};
     }
+    auto machine = std::unique_ptr<llvm::TargetMachine>(
+        target->createTargetMachine(target_id, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_));
+    if(!machine) diagnostics.report(Stage::Codegen, {0, 0}, "Could not create a native target machine");
+    return machine;
+}
 
-    llvm::TargetOptions opt;
-    auto target_machine = std::unique_ptr<llvm::TargetMachine>(
-        target->createTargetMachine(triple, "generic", "", opt, llvm::Reloc::PIC_)
-    );
+void configure_module(llvm::Module& module, const llvm::TargetMachine& target) {
+#if LLVM_VERSION_MAJOR >= 21
+    module.setTargetTriple(target.getTargetTriple());
+#else
+    module.setTargetTriple(target.getTargetTriple().str());
+#endif
+    module.setDataLayout(target.createDataLayout());
+}
 
-    module.setDataLayout(target_machine->createDataLayout());
+bool valid_ir(llvm::Module& module, DiagnosticEngine& diagnostics) {
+    std::string error;
+    llvm::raw_string_ostream out(error);
+    if(!llvm::verifyModule(module, &out)) return true;
+    diagnostics.report(Stage::Codegen, {0, 0}, "Invalid generated LLVM IR: " + error);
+    return false;
+}
+}
 
+bool Driver::emit_object_file(llvm::Module& module, llvm::TargetMachine& target_machine,
+                              const fs::path& obj_path, bool optimize) {
     if(optimize) {
         llvm::LoopAnalysisManager lam;
         llvm::FunctionAnalysisManager fam;
         llvm::CGSCCAnalysisManager cgam;
         llvm::ModuleAnalysisManager mam;
 
-        llvm::PassBuilder pb(target_machine.get());
+        llvm::PassBuilder pb(&target_machine);
         pb.registerModuleAnalyses(mam);
         pb.registerCGSCCAnalyses(cgam);
         pb.registerFunctionAnalyses(fam);
@@ -252,155 +257,35 @@ bool Driver::emit_object_file(llvm::Module& module, const fs::path& obj_path, bo
     }
 
     llvm::legacy::PassManager pass;
-    if(target_machine->addPassesToEmitFile(pass, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+    if(target_machine.addPassesToEmitFile(pass, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
         diagnostics.report(Stage::Codegen, {0, 0}, "TargetMachine cannot emit object file", Severity::Error);
         return false;
     }
 
     pass.run(module);
-    dest.flush();
+    dest.close();
+    if(dest.has_error()) {
+        diagnostics.report(Stage::Codegen, {0, 0}, "Could not write temporary object: " + dest.error().message());
+        dest.clear_error();
+        return false;
+    }
     return true;
 }
 
 bool Driver::link_executable(const fs::path& obj_path, const BuildOptions& options, string& used_linker) {
-#if defined(LANG_HAS_LLD) && !defined(__APPLE__) && (LLVM_VERSION_MAJOR < 22)
-{
-        string lld_out, lld_err;
-        llvm::raw_string_ostream out_os(lld_out), err_os(lld_err);
-
-#if defined(_WIN32) && defined(__MINGW32__)
-        fs::path mingw_lib;
-        fs::path mingw_gcc_lib;
-        fs::path probe_base;
-        if(auto cc = llvm::sys::findProgramByName("gcc")) {
-            probe_base = fs::path(*cc).parent_path().parent_path();
-        } else {
-            probe_base = get_executable_dir().parent_path();
-        }
-        if(fs::exists(probe_base / "x86_64-w64-mingw32" / "lib" / "crt2.o")) {
-            mingw_lib = probe_base / "x86_64-w64-mingw32" / "lib";
-        } else if(fs::exists(probe_base / "lib" / "crt2.o")) {
-            mingw_lib = probe_base / "lib";
-        }
-
-        if(!mingw_lib.empty()) {
-            fs::path gcc_root = probe_base / "lib" / "gcc" / "x86_64-w64-mingw32";
-            if(fs::exists(gcc_root)) {
-                for(const auto& entry : fs::directory_iterator(gcc_root)) {
-                    if(entry.is_directory() && fs::exists(entry.path() / "crtbegin.o")) {
-                        mingw_gcc_lib = entry.path();
-                        break;
-                    }
-                }
-            }
-
-            vector<string> owned_lld = {
-                "ld.lld",
-                "--threads=1",
-                "-m", "i386pep",
-                "-Bdynamic",
-                "-o", options.output_path.string(),
-                (mingw_lib / "crt2.o").string()
-            };
-            if(!mingw_gcc_lib.empty()) {
-                owned_lld.push_back((mingw_gcc_lib / "crtbegin.o").string());
-            }
-            owned_lld.push_back("-L" + mingw_lib.string());
-            if(!mingw_gcc_lib.empty()) {
-                owned_lld.push_back("-L" + mingw_gcc_lib.string());
-            }
-            for(const auto& dir : options.lib_paths) {
-                owned_lld.push_back("-L" + dir);
-            }
-
-            owned_lld.push_back(obj_path.string());
-
-            for(const auto& lib : options.libs) {
-                owned_lld.push_back("-l" + lib);
-            }
-
-            owned_lld.push_back("-lmingw32");
-            if(!mingw_gcc_lib.empty()) {
-                owned_lld.push_back("-lgcc");
-                owned_lld.push_back("-lgcc_eh");
-            }
-            owned_lld.push_back("-lmoldname");
-            owned_lld.push_back("-lmingwex");
-            owned_lld.push_back("-lmsvcrt");
-            owned_lld.push_back("-ladvapi32");
-            owned_lld.push_back("-lshell32");
-            owned_lld.push_back("-luser32");
-            owned_lld.push_back("-lkernel32");
-            if(!mingw_gcc_lib.empty()) {
-                owned_lld.push_back((mingw_gcc_lib / "crtend.o").string());
-            }
-
-            vector<const char*> lld_args;
-            lld_args.reserve(owned_lld.size());
-            for(const auto& a : owned_lld) lld_args.push_back(a.c_str());
-
-            bool linked = lld::mingw::link(lld_args, out_os, err_os, false, false);
-            lld::CommonLinkerContext::destroy();
-            if(linked) {
-                used_linker = "LLD (MinGW)";
-                return true;
-            }
-        }
-#elif defined(_WIN32)
-        string out_arg = "/out:" + options.output_path.string();
-        vector<string> owned_lld = {
-            "lld-link",
-            "/threads:1",
-            obj_path.string(),
-            out_arg,
-            "/defaultlib:libcmt",
-            "/defaultlib:oldnames"
-        };
-        for(const auto& dir : options.lib_paths) owned_lld.push_back("/libpath:" + dir);
-        for(const auto& lib : options.libs) owned_lld.push_back(lib.ends_with(".lib") ? lib : (lib + ".lib"));
-
-        vector<const char*> lld_args;
-        lld_args.reserve(owned_lld.size());
-        for(const auto& a : owned_lld) lld_args.push_back(a.c_str());
-
-        bool linked = (lld::coff::link(lld_args, out_os, err_os, false, false).retCode == 0);
-        lld::CommonLinkerContext::destroy();
-        if(linked) {
-            used_linker = "LLD (COFF)";
-            return true;
-        }
+#ifdef __MINGW32__
+    // A host clang on PATH may default to MSVC rather than the MinGW ABI.
+    auto linker = llvm::sys::findProgramByName("g++");
+    if(!linker) linker = llvm::sys::findProgramByName("clang");
 #else
-        vector<string> owned_lld = {
-            "ld.lld",
-            "--threads=1",
-            obj_path.string(),
-            "-o", options.output_path.string(),
-            "-lc"
-        };
-        for(const auto& dir : options.lib_paths) owned_lld.push_back("-L" + dir);
-        for(const auto& lib : options.libs) owned_lld.push_back("-l" + lib);
-
-        vector<const char*> lld_args;
-        lld_args.reserve(owned_lld.size());
-        for(const auto& a : owned_lld) lld_args.push_back(a.c_str());
-
-        bool linked = (lld::elf::link(lld_args, out_os, err_os, false, false).retCode == 0);
-        lld::CommonLinkerContext::destroy();
-        if(linked) {
-            used_linker = "LLD (ELF)";
-            return true;
-        }
-#endif
-    }
-#endif
-
     auto linker = llvm::sys::findProgramByName("clang");
     if(!linker) linker = llvm::sys::findProgramByName("g++");
+#endif
     if(!linker) linker = llvm::sys::findProgramByName("gcc");
 
     if(!linker) {
         diagnostics.report(Stage::Linker, {0, 0},
-            "No system linker (lld, clang, g++, or gcc) found", Severity::Error);
+            "No native compiler driver (clang, g++ or gcc) found for linking", Severity::Error);
         return false;
     }
 
@@ -435,6 +320,25 @@ bool Driver::link_executable(const fs::path& obj_path, const BuildOptions& optio
     return true;
 }
 
+vector<const ast::Program*> Driver::collect_imports(
+    const ModuleUnit& unit, const unordered_map<string, ModuleUnit>& modules,
+    const vector<string>& topo_order) {
+    vector<string> pending = unit.direct_deps;
+    unordered_set<string> reachable;
+    while(!pending.empty()) {
+        auto dep = move(pending.back());
+        pending.pop_back();
+        if(!reachable.insert(dep).second) continue;
+        const auto& children = modules.at(dep).direct_deps;
+        pending.insert(pending.end(), children.begin(), children.end());
+    }
+    vector<const ast::Program*> imports;
+    for(const auto& key : topo_order) {
+        if(reachable.contains(key)) imports.push_back(&modules.at(key).ast);
+    }
+    return imports;
+}
+
 bool Driver::build(const BuildOptions& options) {
     if(options.input_files.empty()) return false;
 
@@ -455,7 +359,10 @@ bool Driver::build(const BuildOptions& options) {
         }
     }
 
+    auto target = native_target(diagnostics);
+    if(!target) return false;
     auto combined = std::make_unique<llvm::Module>("program", context);
+    configure_module(*combined, *target);
     llvm::Linker linker(*combined);
     Monomorphizer mono(diagnostics);
 
@@ -465,11 +372,7 @@ bool Driver::build(const BuildOptions& options) {
         string mod_name = unit.canonical_path.filename().string();
         int base_pct = 20 + static_cast<int>((idx * 50) / n);
 
-        vector<const ast::Program*> imported_progs;
-        imported_progs.reserve(idx);
-        for(std::size_t dep_i = 0; dep_i < idx; ++dep_i) {
-            imported_progs.push_back(&modules.at(topo_order[dep_i]).ast);
-        }
+        auto imported_progs = collect_imports(unit, modules, topo_order);
 
         step_msg(base_pct, "Type checking " + mod_name + "...");
         
@@ -482,9 +385,11 @@ bool Driver::build(const BuildOptions& options) {
 
         step_msg(base_pct + static_cast<int>(25 / n), "Generating IR for " + mod_name + "...");
         Codegen codegen(context, diagnostics, unit.canonical_path.stem().string());
+        configure_module(codegen.ir_module(), *target);
         codegen.generate(unit.ast, imported_progs);
         if(diagnostics.has_errors()) return false;
 
+        if(!valid_ir(codegen.ir_module(), diagnostics)) return false;
         if(linker.linkInModule(codegen.take_module())) {
             diagnostics.report(Stage::Linker, {0, 0},
                 "Failed to link module: " + unit.canonical_path.string(), Severity::Error);
@@ -507,29 +412,44 @@ bool Driver::build(const BuildOptions& options) {
         }
     }
 
+    if(!valid_ir(*combined, diagnostics)) return false;
     if(options.emit_llvm || options.output_path.extension() == ".ll") {
         error_code ec;
         llvm::raw_fd_ostream out(options.output_path.string(), ec, llvm::sys::fs::OF_None);
-        if(ec) return false;
+        if(ec) {
+            diagnostics.report(Stage::Codegen, {0, 0}, "Could not open IR output: " + ec.message());
+            return false;
+        }
         combined->print(out, nullptr);
+        out.close();
+        if(out.has_error()) {
+            diagnostics.report(Stage::Codegen, {0, 0}, "Could not write LLVM IR: " + out.error().message());
+            out.clear_error();
+            return false;
+        }
         step_msg(100, "Wrote LLVM IR -> " + options.output_path.string());
         return true;
     }
 
     step_msg(80, options.optimize ? "Optimizing (-O2) & emitting object file..." : "Emitting object file (-O0)...");
-    fs::path temp_obj = fs::temp_directory_path() / (options.output_path.stem().string() + "_tmp.o");
-    if(!emit_object_file(*combined, temp_obj, options.optimize)) {
-        error_code ec;
-        fs::remove(temp_obj, ec);
+    llvm::SmallString<128> temp_dir_name;
+    if(auto ec = llvm::sys::fs::createUniqueDirectory("thorne", temp_dir_name)) {
+        diagnostics.report(Stage::Codegen, {0, 0}, "Could not create private build directory: " + ec.message());
         return false;
     }
+    const fs::path temp_dir(temp_dir_name.str().str());
+    const fs::path temp_obj = temp_dir / "module.o";
+    auto cleanup = llvm::make_scope_exit([&] {
+        error_code ignored;
+        fs::remove(temp_obj, ignored);
+        fs::remove(temp_dir, ignored);
+    });
+    if(!emit_object_file(*combined, *target, temp_obj, options.optimize)) return false;
 
     step_msg(92, "Linking " + options.output_path.string() + "...");
     string used_linker;
     bool ok = link_executable(temp_obj, options, used_linker);
 
-    error_code ec;
-    fs::remove(temp_obj, ec);
     if(ok) {
         step_msg(96, "Linked via " + used_linker);
         step_msg(100, "Done -> " + options.output_path.string());
@@ -550,6 +470,7 @@ bool Driver::check_buffer(
 
     Parser parser(tokens, diagnostics);
     ast::Program main_prog = parser.parse();
+    if(diagnostics.has_errors()) return false;
 
     unordered_map<string, ModuleUnit> modules;
     unordered_set<string> visiting;
@@ -574,15 +495,13 @@ bool Driver::check_buffer(
     Monomorphizer mono(diagnostics);
     for(std::size_t idx = 0; idx < topo_order.size(); ++idx) {
         auto& unit = modules.at(topo_order[idx]);
-        vector<const ast::Program*> imported_progs;
-        imported_progs.reserve(idx);
-        for(std::size_t dep_i = 0; dep_i < idx; ++dep_i) {
-            imported_progs.push_back(&modules.at(topo_order[dep_i]).ast);
-        }
+        auto imported_progs = collect_imports(unit, modules, topo_order);
 
         mono.run(unit.ast, imported_progs);
+        if(diagnostics.has_errors()) return false;
         TypeChecker checker(diagnostics);
         checker.check(unit.ast, imported_progs);
+        if(diagnostics.has_errors()) return false;
     }
     return !diagnostics.has_errors();
 }

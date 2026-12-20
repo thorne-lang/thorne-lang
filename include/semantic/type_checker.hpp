@@ -55,6 +55,8 @@ private:
     // --- Struct & Composite Helpers ---
     bool is_valid_type(const ast::Type& type, SourceLocation loc);
     bool is_lvalue(const ast::Expr& expr) const;
+    bool is_mutable_lvalue(const ast::Expr& expr) const;
+    void check_ref_argument(ast::Expr& arg, const ast::Type& type, bool is_const);
     ast::Type check_array_literal(ast::ArrayLiteralExpr& expr, ast::Type expected_type);
     ast::Type check_index(ast::IndexExpr& expr);
     ast::Type check_struct_init(ast::StructInitExpr& expr);

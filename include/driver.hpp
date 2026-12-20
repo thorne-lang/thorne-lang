@@ -14,6 +14,8 @@
 #include "ast.hpp"
 #include "diagnostics.hpp"
 
+namespace llvm { class TargetMachine; }
+
 namespace lang {
 
 struct BuildOptions {
@@ -56,7 +58,10 @@ private:
         std::vector<std::string>& topo_order
     );
 
-    bool emit_object_file(llvm::Module& module, const std::filesystem::path& obj_path, bool optimize);
+    static std::vector<const ast::Program*> collect_imports(
+        const ModuleUnit& unit, const std::unordered_map<std::string, ModuleUnit>& modules,
+        const std::vector<std::string>& topo_order);
+    bool emit_object_file(llvm::Module& module, llvm::TargetMachine& target_machine, const std::filesystem::path& obj_path, bool optimize);
     bool link_executable(const std::filesystem::path& obj_path, const BuildOptions& options,  std::string& used_linker);
 
 public:

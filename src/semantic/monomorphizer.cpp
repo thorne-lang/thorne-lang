@@ -131,6 +131,7 @@ unique_ptr<ast::Expr> Monomorphizer::clone_expr(const ast::Expr& expr, const Typ
         return n;
     }
     if(auto* call = dynamic_cast<const ast::CallExpr*>(&expr)) {
+        if(call->resolved_cast) return clone_expr(*call->resolved_cast, tsub, csub);
         vector<unique_ptr<ast::Expr>> args;
         args.reserve(call->args.size());
         for(const auto& a : call->args) {
@@ -142,6 +143,7 @@ unique_ptr<ast::Expr> Monomorphizer::clone_expr(const ast::Expr& expr, const Typ
             targs.push_back(subst_type(ta, tsub, csub));
         }
         auto n = make_unique<ast::CallExpr>(clone_expr(*call->callee, tsub, csub), move(args), move(targs));
+        n->pointer_cast_hint = subst_type(call->pointer_cast_hint, tsub, csub);
         n->loc = call->loc;
         return n;
     }
@@ -380,7 +382,7 @@ string Monomorphizer::instantiate_func(const string& base_name, const vector<ast
     return mangled;
 }
 
-void Monomorphizer::ensure_method_on_type(const ast::Type& receiver_t, const string& method_name, SourceLocation loc) {
+void Monomorphizer::ensure_method_on_type(const ast::Type& receiver_t, const string& method_name) {
     if(!receiver_t) return;
 
     auto instantiate_matched = [&](const ast::FuncDecl* fn, const string& concrete_name,
@@ -516,25 +518,67 @@ ast::Type Monomorphizer::guess_expr_type(const ast::Expr& expr) {
         if(holds_alternative<string>(lit->value))      return ast::make_type(ast::TypeKind::Str);
     }
     if(auto* var = dynamic_cast<const ast::VarExpr*>(&expr)) {
-        if(auto it = var_types.find(var->name); it != var_types.end()) return it->second;
+        if(auto it = var_types.find(var->name); it != var_types.end()) {
+            auto type = it->second;
+            return type && type->kind == ast::TypeKind::Ref ? type->inner : type;
+        }
+        if(auto sep = var->name.rfind("::"); sep != string::npos &&
+           known_enums.contains(var->name.substr(0, sep))) return ast::make_custom(var->name.substr(0, sep));
     }
+    if(auto* cast = dynamic_cast<const ast::CastExpr*>(&expr)) return cast->target_type;
+    if(dynamic_cast<const ast::SizeofExpr*>(&expr)) return ast::make_type(ast::TypeKind::Int64);
     if(auto* un = dynamic_cast<const ast::UnaryExpr*>(&expr)) {
         ast::Type inner = guess_expr_type(*un->operand);
         if(!inner) return nullptr;
         if(un->op == TokenType::Ampersand) return ast::make_ptr(inner);
+        if(un->op == TokenType::Bang) return ast::make_type(ast::TypeKind::Bool);
         if(un->op == TokenType::Star && (inner->kind == ast::TypeKind::Ptr || inner->kind == ast::TypeKind::Ref)) {
             return inner->inner;
         }
         return inner;
     }
     if(auto* bin = dynamic_cast<const ast::BinaryExpr*>(&expr)) {
+        switch(bin->op) {
+            case TokenType::EqualEqual: case TokenType::BangEqual:
+            case TokenType::Less: case TokenType::LessEqual:
+            case TokenType::Greater: case TokenType::GreaterEqual:
+            case TokenType::AmpersandAmpersand: case TokenType::PipePipe:
+                return ast::make_type(ast::TypeKind::Bool);
+            default: break;
+        }
         ast::Type lt = guess_expr_type(*bin->left);
         ast::Type rt = guess_expr_type(*bin->right);
         if(bin->op == TokenType::Plus) {
             if(lt && lt->kind == ast::TypeKind::Str) return lt;
             if(rt && rt->kind == ast::TypeKind::Str) return rt;
         }
+        if(rt && (rt->kind == ast::TypeKind::Float32 || rt->kind == ast::TypeKind::Float64) &&
+           dynamic_cast<const ast::LiteralExpr*>(bin->left.get())) return rt;
         return lt ? lt : rt;
+    }
+    if(auto* call = dynamic_cast<const ast::CallExpr*>(&expr)) {
+        if(auto* var = dynamic_cast<const ast::VarExpr*>(call->callee.get())) {
+            if(auto t = guess_expr_type(*var); t && t->kind == ast::TypeKind::Func) return t->inner;
+            if(auto it = func_return_types.find(current_namespace + "::" + var->name);
+               it != func_return_types.end()) return it->second;
+            if(auto it = func_return_types.find(var->name); it != func_return_types.end()) return it->second;
+            for(auto it = active_uses.rbegin(); it != active_uses.rend(); ++it) {
+                if(auto found = func_return_types.find(it->path + "::" + var->name);
+                   found != func_return_types.end()) return found->second;
+                if(it->path.ends_with("::" + var->name)) {
+                    if(auto found = func_return_types.find(it->path); found != func_return_types.end()) return found->second;
+                }
+            }
+        } else if(auto* mem = dynamic_cast<const ast::MemberExpr*>(call->callee.get())) {
+            auto receiver = guess_expr_type(*mem->object);
+            if(receiver && receiver->kind == ast::TypeKind::Ptr) receiver = receiver->inner;
+            if(receiver) {
+                const auto name = ast::type_key(receiver) + "::" + mem->member;
+                if(auto it = func_return_types.find(name); it != func_return_types.end()) return it->second;
+            }
+        }
+        if(auto t = guess_expr_type(*call->callee); t && t->kind == ast::TypeKind::Func) return t->inner;
+        if(call->pointer_cast_hint) return call->pointer_cast_hint;
     }
     if(auto* st = dynamic_cast<const ast::StructInitExpr*>(&expr)) {
         return ast::make_custom(st->struct_name);
@@ -671,6 +715,7 @@ void Monomorphizer::rewrite_expr(ast::Expr& expr) {
             st->type_args.clear();
         }
     } else if(auto* call = dynamic_cast<ast::CallExpr*>(&expr)) {
+        rewrite_type(call->pointer_cast_hint, call->loc);
         rewrite_expr(*call->callee);
         for(auto& a : call->args) rewrite_expr(*a);
         if(auto* mem = dynamic_cast<ast::MemberExpr*>(call->callee.get())) {
@@ -679,7 +724,7 @@ void Monomorphizer::rewrite_expr(ast::Expr& expr) {
                 recv_t = recv_t->inner;
             }
             if(recv_t) {
-                ensure_method_on_type(recv_t, mem->member, call->loc);
+                ensure_method_on_type(recv_t, mem->member);
             }
         } else if(auto* cv = dynamic_cast<ast::VarExpr*>(call->callee.get())) {
             auto fit = func_templates.find(cv->name);
@@ -724,18 +769,21 @@ void Monomorphizer::rewrite_expr(ast::Expr& expr) {
 }
 
 void Monomorphizer::rewrite_block(ast::BlockStmt& blk) {
+    auto saved_vars = var_types;
+    const auto saved_uses = active_uses.size();
     for(auto& s : blk.stmts) {
-        rewrite_stmt(*s);
+        if(s) rewrite_stmt(*s);
     }
+    var_types = move(saved_vars);
+    active_uses.erase(active_uses.begin() + static_cast<std::ptrdiff_t>(saved_uses), active_uses.end());
 }
 
 void Monomorphizer::rewrite_stmt(ast::Stmt& stmt) {
     if(auto* vd = dynamic_cast<ast::VarDecl*>(&stmt)) {
         rewrite_type(vd->type, vd->loc);
         if(vd->init) rewrite_expr(*vd->init);
-        if(vd->type) {
-            var_types[vd->name] = vd->type;
-        }
+        if(vd->type) var_types[vd->name] = vd->type;
+        else if(vd->init) var_types[vd->name] = guess_expr_type(*vd->init);
     } else if(auto* ud = dynamic_cast<ast::UseDecl*>(&stmt)) {
         active_uses.push_back(*ud);
     } else if(auto* blk = dynamic_cast<ast::BlockStmt*>(&stmt)) {
@@ -758,8 +806,10 @@ void Monomorphizer::rewrite_stmt(ast::Stmt& stmt) {
         if(fr->start) rewrite_expr(*fr->start);
         if(fr->end) rewrite_expr(*fr->end);
         if(fr->step) rewrite_expr(*fr->step);
+        auto saved_vars = var_types;
         var_types[fr->var_name] = ast::make_type(ast::TypeKind::Int64);
         rewrite_block(fr->body);
+        var_types = move(saved_vars);
     } else if(auto* sw = dynamic_cast<ast::SwitchStmt*>(&stmt)) {
         rewrite_expr(*sw->target);
         for(auto& c : sw->cases) {
@@ -826,11 +876,14 @@ void Monomorphizer::run(ast::Program& program, const vector<const ast::Program*>
         rewrite_type(g.type, g.loc);
         if(g.init) rewrite_expr(*g.init);
         if(g.type) var_types[g.name] = g.type;
+        else if(g.init) var_types[g.name] = guess_expr_type(*g.init);
     }
     current_namespace.clear();
 
+    const auto module_vars = var_types;
     for(auto& fn : program.functions) {
         if(!fn.type_params.empty()) continue;
+        var_types = module_vars;
         current_namespace = namespace_of(fn.name);
         for(auto& p : fn.params) {
             rewrite_type(p.type, p.loc);

@@ -3,6 +3,9 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
+#include <stdexcept>
 
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -16,13 +19,44 @@ using std::string;
 using std::string_view;
 
 using std::move;
-using std::stoll;
 using std::stod;
 
 namespace lang {
 
 // --- Internal Helpers ---
 namespace {
+    ast::Type named_pointer_type(const ast::Expr* expr) {
+        std::size_t levels = 0;
+        while(auto* unary = dynamic_cast<const ast::UnaryExpr*>(expr)) {
+            if(unary->op != TokenType::Star) return nullptr;
+            expr = unary->operand.get();
+            ++levels;
+        }
+        const auto* name = dynamic_cast<const ast::VarExpr*>(expr);
+        if(!name || levels == 0) return nullptr;
+        auto type = ast::make_custom(name->name);
+        while(levels > 0) {
+            type = ast::make_ptr(std::move(type));
+            --levels;
+        }
+        return type;
+    }
+
+    int64_t integer_literal(const Token& token, DiagnosticEngine& diagnostics, bool negative = false) {
+        uint64_t magnitude = 0;
+        const auto first = token.name.data();
+        const auto last = first + token.name.size();
+        const auto result = std::from_chars(first, last, magnitude);
+        constexpr auto signed_max = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if(result.ec != std::errc{} || result.ptr != last || magnitude > signed_max + negative) {
+            diagnostics.report(Stage::Parser, token.location, "Integer literal is outside the range of 'int'");
+            return 0;
+        }
+        if(negative && magnitude == signed_max + 1) return std::numeric_limits<int64_t>::min();
+        const auto value = static_cast<int64_t>(magnitude);
+        return negative ? -value : value;
+    }
+
     char unescape_seq(char c) {
         switch (c) {
             case 'n':  return '\n';
@@ -99,9 +133,9 @@ bool Parser::is_cast_ahead() const {
                 end += 2;
             }
             if(peek(end).type != TokenType::RParen) return false;
-            if(end > offset + 1) return true; // e.g. `(ns::type)x`
-
-            // For `(Ident)after` or `(*Ident)after` - it's a cast when `after` starts an operand
+            // If either grammar could apply, leave the expression grouped. A primitive
+            // type is unambiguously a cast; a named type needs a following operand
+            // that cannot also be a binary operator or postfix call.
             TokenType after = peek(end + 1).type;
             return after == TokenType::Identifier ||
                    after == TokenType::IntLiteral ||
@@ -111,11 +145,8 @@ bool Parser::is_cast_ahead() const {
                    after == TokenType::True ||
                    after == TokenType::False ||
                    after == TokenType::Null ||
-                   after == TokenType::LParen ||
                    after == TokenType::Ampersand ||
-                   after == TokenType::Star ||
-                   after == TokenType::Bang ||
-                   after == TokenType::Minus;
+                   after == TokenType::Bang;
         }
         default:
             return false;
@@ -135,7 +166,11 @@ ast::Type Parser::parse_type() {
             return ast::make_array(move(elem_type), 0, move(size_param));
         }
         const Token& size_tok = consume(TokenType::IntLiteral, "Expected array size integer literal");
-        std::size_t size = static_cast<std::size_t>(std::stoull(string(size_tok.name)));
+        const auto parsed = integer_literal(size_tok, diagnostics);
+        if(static_cast<uint64_t>(parsed) > std::numeric_limits<std::size_t>::max()) {
+            diagnostics.report(Stage::Parser, size_tok.location, "Array length exceeds the host size limit");
+        }
+        std::size_t size = static_cast<std::size_t>(parsed);
         consume(TokenType::RBracket, "Expected ']' after array size");
         return ast::make_array(move(elem_type), size);
     }
@@ -242,6 +277,15 @@ unique_ptr<ast::Expr> Parser::parse_unary() {
         return make_node<ast::CastExpr>(loc, move(target), move(operand));
     }
 
+    if(check(TokenType::Minus) && peek(1).type == TokenType::IntLiteral) {
+        const auto after = peek(2).type;
+        if(after != TokenType::LParen && after != TokenType::LBracket && after != TokenType::Dot &&
+           after != TokenType::PlusPlus && after != TokenType::MinusMinus) {
+            const auto loc = next().location;
+            return make_node<ast::LiteralExpr>(loc, integer_literal(next(), diagnostics, true));
+        }
+    }
+
     if(match(TokenType::Minus, TokenType::Bang, TokenType::Star, TokenType::Ampersand,
               TokenType::PlusPlus, TokenType::MinusMinus)) {
         Token op = previous();
@@ -252,7 +296,9 @@ unique_ptr<ast::Expr> Parser::parse_unary() {
 }
 
 unique_ptr<ast::Expr> Parser::parse_postfix() {
+    const bool grouped = check(TokenType::LParen);
     auto expr = parse_primary();
+    auto pointer_cast_hint = grouped ? named_pointer_type(expr.get()) : nullptr;
 
     while (true) {
         if(match(TokenType::LParen)) {
@@ -264,7 +310,9 @@ unique_ptr<ast::Expr> Parser::parse_postfix() {
                 } while (match(TokenType::Comma) && !is_at_end());
             }
             consume(TokenType::RParen, "Expected ')' after arguments");
-            expr = make_node<ast::CallExpr>(loc, move(expr), move(args));
+            auto call = make_node<ast::CallExpr>(loc, move(expr), move(args));
+            if(call->args.size() == 1) call->pointer_cast_hint = move(pointer_cast_hint);
+            expr = move(call);
         } else if(match(TokenType::LBracket)) {
             SourceLocation loc = previous().location;
             auto index = parse_expr();
@@ -280,6 +328,7 @@ unique_ptr<ast::Expr> Parser::parse_postfix() {
         } else {
             break;
         }
+        pointer_cast_hint.reset();
     }
 
     return expr;
@@ -296,8 +345,19 @@ unique_ptr<ast::Expr> Parser::parse_primary() {
     if(match(TokenType::Null))         return make_node<ast::LiteralExpr>(previous().location, nullptr);
 
     // Int & Float
-    if(match(TokenType::IntLiteral))   return make_node<ast::LiteralExpr>(loc, stoll(string(previous().name)));
-    if(match(TokenType::FloatLiteral)) return make_node<ast::LiteralExpr>(loc, stod(string(previous().name)));
+    if(match(TokenType::IntLiteral)) {
+        return make_node<ast::LiteralExpr>(loc, integer_literal(previous(), diagnostics));
+    }
+    if(match(TokenType::FloatLiteral)) {
+        try {
+            return make_node<ast::LiteralExpr>(loc, stod(previous().name));
+        } catch(const std::invalid_argument&) {
+            diagnostics.report(Stage::Parser, loc, "Invalid floating-point literal");
+        } catch(const std::out_of_range&) {
+            diagnostics.report(Stage::Parser, loc, "Floating-point literal is outside the range of 'float'");
+        }
+        return make_node<ast::LiteralExpr>(loc, 0.0);
+    }
 
     // String & Char
     if(match(TokenType::CharLiteral))  return make_node<ast::LiteralExpr>(loc, unescape_char(previous().name));
@@ -774,11 +834,13 @@ ast::StructDecl Parser::parse_struct_decl() {
     consume(TokenType::LBrace, "Expected '{' after struct name");
     vector<ast::StructField> fields;
     while (!check(TokenType::RBrace) && !is_at_end()) {
+        const auto before = current;
         SourceLocation field_loc = peek().location;
         ast::Type field_type = parse_type();
         const Token& field_name = consume(TokenType::Identifier, "Expected field name");
         consume(TokenType::Semicolon, "Expected ';' after struct field");
         fields.push_back(ast::StructField{string(field_name.name), move(field_type), field_loc});
+        if(current == before) next();
     }
     consume(TokenType::RBrace, "Expected '}' after struct fields");
 
@@ -795,22 +857,24 @@ ast::EnumDecl Parser::parse_enum_decl() {
     consume(TokenType::LBrace, "Expected '{' after enum name");
     vector<ast::EnumVariant> variants;
     int64_t next_val = 0;
+    bool implicit_value_available = true;
 
     while (!check(TokenType::RBrace) && !is_at_end()) {
         SourceLocation v_loc = peek().location;
         const Token& v_tok = consume(TokenType::Identifier, "Expected enum variant name");
         string v_name(v_tok.name);
 
-        if(match(TokenType::Equal)) {
-            bool neg = match(TokenType::Minus);
+        const bool explicit_value = match(TokenType::Equal);
+        if(explicit_value) {
+            const bool negative = match(TokenType::Minus);
             const Token& num_tok = consume(TokenType::IntLiteral, "Expected integer value after '=' in enum variant");
-            int64_t val = std::stoll(string(num_tok.name));
-            if(neg) val = -val;
-            variants.emplace_back(move(v_name), val, true, v_loc);
-            next_val = val + 1;
-        } else {
-            variants.emplace_back(move(v_name), next_val++, false, v_loc);
+            next_val = integer_literal(num_tok, diagnostics, negative);
+        } else if(!implicit_value_available) {
+            diagnostics.report(Stage::Parser, v_loc, "Implicit enum value is outside the range of 'int'");
         }
+        variants.emplace_back(move(v_name), next_val, explicit_value, v_loc);
+        implicit_value_available = next_val < std::numeric_limits<int64_t>::max();
+        if(implicit_value_available) ++next_val;
 
         if(!match(TokenType::Comma)) {
             break;

@@ -1,0 +1,18 @@
+extern "C" func GetTickCount64() int;
+extern "C" func Sleep(i32 ms);
+extern "C" func _fseeki64(*void stream, int offset, i32 origin) i32;
+extern "C" func _ftelli64(*void stream) int;
+
+namespace thorne_platform {
+    func now_ms() int { return GetTickCount64(); }
+    func sleep_ms(int ms) {
+        // Sleep takes a 32-bit DWORD. Keep each finite interval within i32.
+        while ms > 2147483647 {
+            Sleep(2147483647);
+            ms -= 2147483647;
+        }
+        if ms > 0 { Sleep((i32)ms); }
+    }
+    func seek(*void stream, int offset, i32 origin) i32 { return _fseeki64(stream, offset, origin); }
+    func tell(*void stream) int { return _ftelli64(stream); }
+}

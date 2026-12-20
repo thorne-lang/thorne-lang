@@ -147,11 +147,11 @@ inline Type primitive_from_token(TokenType t) {
 // --- Base Structs --- 
 struct Expr { 
     Type type;
-    SourceLocation loc;
+    SourceLocation loc{};
     virtual ~Expr() = default; 
 };
 struct Stmt {
-    SourceLocation loc;
+    SourceLocation loc{};
     virtual ~Stmt() = default; 
 };
 
@@ -208,7 +208,10 @@ struct CallExpr : Expr {
     std::unique_ptr<Expr> callee;
     std::vector<std::unique_ptr<Expr>> args;
     std::vector<Type> type_args;
-    
+    // A grouped (*name)(arg) can be a dereferenced call or a named pointer cast.
+    Type pointer_cast_hint;
+    std::unique_ptr<CastExpr> resolved_cast;
+
     explicit CallExpr(std::unique_ptr<Expr> callee, std::vector<std::unique_ptr<Expr>> args,
                       std::vector<Type> type_args = {}) 
         : callee(std::move(callee)), 

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -eu
+
+package_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+install_dir="$HOME/.thorne"
+# Don't touch the user's configuration if this build can't start here.
+"$package_dir/bin/thc" --version
+mkdir -p "$install_dir"
+cp -R "$package_dir/bin" "$package_dir/std" "$package_dir/vscode" "$install_dir/"
+cp "$package_dir/LICENSE" "$package_dir/THIRD_PARTY_NOTICES" "$install_dir/"
+shell_rc="$HOME/.bashrc"
+if [[ "${SHELL:-}" == *zsh ]]; then shell_rc="$HOME/.zshrc"; fi
+path_line='export PATH="$HOME/.thorne/bin:$PATH"'
+if ! grep -Fxq "$path_line" "$shell_rc" 2>/dev/null; then
+    printf '\n%s\n' "$path_line" >> "$shell_rc"
+fi
+printf 'Installed Thorne %s in %s. Open a new terminal to use thc.\n' '@VERSION@' "$install_dir"
+if command -v code >/dev/null 2>&1; then
+    if ! code --install-extension "$install_dir/vscode/thorne-lang-@VERSION@.vsix"; then
+        printf 'The compiler is installed, but installing the VS Code extension failed.\n' >&2
+        exit 1
+    fi
+else
+    printf 'VS Code extension not installed (no code command). VSIX: %s\n' "$install_dir/vscode/thorne-lang-@VERSION@.vsix"
+fi

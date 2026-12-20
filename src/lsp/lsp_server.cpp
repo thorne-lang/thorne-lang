@@ -1,7 +1,8 @@
 #include "lsp/lsp_server.hpp"
 
 #include <cstdio>
-#include <cstdlib>
+#include <limits>
+#include "protocol.hpp"
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -29,38 +30,34 @@ using std::unordered_map;
 namespace lang::lsp {
 namespace {
 
-string uri_to_path(llvm::StringRef uri) {
-    if(uri.starts_with("file:///")) {
-        string raw = uri.substr(8).str();
-        // Decode %3A = ':' and %20 = ' '
-        string out;
-        for(std::size_t i = 0; i < raw.size(); ++i) {
-            if(raw[i] == '%' && i + 2 < raw.size()) {
-                int hex = std::strtol(raw.substr(i + 1, 2).c_str(), nullptr, 16);
-                out.push_back(static_cast<char>(hex));
-                i += 2;
-            } else {
-                out.push_back(raw[i]);
-            }
-        }
-        return out;
-    }
-    return uri.str();
-}
-
 void send_message(const string& body) {
     std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body;
     std::cout.flush();
 }
 
-void publish_diagnostics(const string& uri, const string& text) {
+void send_error(const json::Value* id, int code, const char* message) {
+    string response;
+    llvm::raw_string_ostream os(response);
+    json::OStream j(os);
+    j.object([&] {
+        j.attribute("jsonrpc", "2.0");
+        if (id) j.attribute("id", *id); else j.attribute("id", nullptr);
+        j.attributeObject("error", [&] {
+            j.attribute("code", code);
+            j.attribute("message", message);
+        });
+    });
+    os.flush();
+    send_message(response);
+}
+
+void publish_diagnostics(const string& uri, const string& text, const fs::path* file_path) {
     DiagnosticEngine diag;
     diag.set_max_errors(25);
-
-    Driver driver(diag);
-    fs::path file_path = uri_to_path(uri);
-    driver.check_buffer(file_path, text);
-
+    if (file_path) {
+        Driver driver(diag);
+        driver.check_buffer(*file_path, text);
+    }
     string out_str;
     llvm::raw_string_ostream os(out_str);
     json::OStream j(os);
@@ -73,18 +70,24 @@ void publish_diagnostics(const string& uri, const string& text) {
             j.attributeArray("diagnostics", [&] {
                 for(const auto& d : diag.get_diagnostics()) {
                     int line = d.location.line > 0 ? static_cast<int>(d.location.line) - 1 : 0;
-                    int col  = d.location.column > 0 ? static_cast<int>(d.location.column) - 1 : 0;
+                    auto source_line = protocol::line_at(text, line);
+                    const auto byte = d.location.column > 0 ? d.location.column - 1 : 0;
+                    const auto start = protocol::column_at(source_line, byte, false);
+                    std::size_t end = start.utf16;
+                    if (start.byte < source_line.size()) {
+                        end += static_cast<unsigned char>(source_line[start.byte]) >= 0xf0 ? 2 : 1;
+                    }
                     int sev  = (d.severity == Severity::Warning) ? 2 : 1;
 
                     j.object([&] {
                         j.attributeObject("range", [&] {
                             j.attributeObject("start", [&] {
                                 j.attribute("line", line);
-                                j.attribute("character", col);
+                                j.attribute("character", static_cast<int>(start.utf16));
                             });
                             j.attributeObject("end", [&] {
                                 j.attribute("line", line);
-                                j.attribute("character", col + 12);
+                                j.attribute("character", static_cast<int>(end));
                             });
                         });
                         j.attribute("severity", sev);
@@ -110,33 +113,36 @@ int run_server() {
 
     unordered_map<string, string> open_docs;
 
+    bool initialized = false, shutdown = false;
     while(true) {
-        string line;
-        std::size_t content_length = 0;
-
-        while(std::getline(std::cin, line)) {
-            if(!line.empty() && line.back() == '\r') line.pop_back();
-            if(line.empty()) break;
-            if(line.rfind("Content-Length:", 0) == 0) {
-                content_length = static_cast<std::size_t>(std::stoull(line.substr(15)));
-            }
-        }
-
-        if(!std::cin || content_length == 0) break;
-
-        string payload(content_length, '\0');
-        std::cin.read(payload.data(), static_cast<std::streamsize>(content_length));
-        if(!std::cin) break;
+        string payload;
+        auto frame = protocol::read_frame(std::cin, payload);
+        if (frame == protocol::Frame::eof) return shutdown ? 0 : 1;
+        if (frame == protocol::Frame::invalid) return 1;
 
         auto parsed = json::parse(payload);
-        if(!parsed) continue;
+        if (!parsed) {
+            llvm::consumeError(parsed.takeError());
+            send_error(nullptr, -32700, "Parse error");
+            continue;
+        }
         auto* obj = parsed->getAsObject();
-        if(!obj) continue;
-
+        if (!obj) { send_error(nullptr, -32600, "Invalid Request"); continue; }
         auto method = obj->getString("method");
         auto* id_val = obj->get("id");
+        if (!method) continue; // Responses have no method.
+        if (*method == "exit") return shutdown ? 0 : 1;
+        if (shutdown || (*method == "initialize" && initialized)) {
+            if (id_val) send_error(id_val, -32600, "Invalid Request");
+            continue;
+        }
+        if (*method != "initialize" && !initialized) {
+            if (id_val) send_error(id_val, -32002, "Server not initialized");
+            continue;
+        }
 
-        if(method && *method == "initialize" && id_val) {
+        if (*method == "initialize" && id_val) {
+            initialized = true;
             string resp;
             llvm::raw_string_ostream os(resp);
             json::OStream j(os);
@@ -145,7 +151,11 @@ int run_server() {
                 j.attribute("id", *id_val);
                 j.attributeObject("result", [&] {
                     j.attributeObject("capabilities", [&] {
-                        j.attribute("textDocumentSync", 1); // Full document sync
+                        j.attribute("positionEncoding", "utf-16");
+                        j.attributeObject("textDocumentSync", [&] {
+                            j.attribute("openClose", true);
+                            j.attribute("change", 1); // Full document sync
+                        });
                         j.attributeObject("completionProvider", [&] {
                             j.attributeArray("triggerCharacters", [&] {
                                 j.value(".");
@@ -157,7 +167,8 @@ int run_server() {
             });
             os.flush();
             send_message(resp);
-        } else if(method && *method == "shutdown" && id_val) {
+        } else if(*method == "shutdown" && id_val) {
+            shutdown = true;
             string resp;
             llvm::raw_string_ostream os(resp);
             json::OStream j(os);
@@ -168,35 +179,47 @@ int run_server() {
             });
             os.flush();
             send_message(resp);
-        } else if(method && *method == "exit") {
-            break;
-        } else if(method && *method == "textDocument/didOpen") {
+        } else if(*method == "textDocument/didOpen") {
             if(auto* params = obj->getObject("params")) {
                 if(auto* td = params->getObject("textDocument")) {
                     auto uri = td->getString("uri");
                     auto text = td->getString("text");
                     if(uri && text) {
-                        open_docs[uri->str()] = text->str();
-                        publish_diagnostics(uri->str(), text->str());
+                        if (auto path = protocol::file_path(uri->str())) {
+                            auto& contents = open_docs[uri->str()];
+                            contents = text->str();
+                            publish_diagnostics(uri->str(), contents, &*path);
+                        }
                     }
                 }
             }
-        } else if(method && *method == "textDocument/didChange") {
+        } else if(*method == "textDocument/didChange") {
             if(auto* params = obj->getObject("params")) {
                 if(auto* td = params->getObject("textDocument")) {
                     auto uri = td->getString("uri");
                     auto* changes = params->getArray("contentChanges");
-                    if(uri && changes && !changes->empty()) {
-                        if(auto* ch0 = (*changes)[0].getAsObject()) {
-                            if(auto text = ch0->getString("text")) {
-                                open_docs[uri->str()] = text->str();
-                                publish_diagnostics(uri->str(), text->str());
+                    if(uri && open_docs.contains(uri->str()) && changes && !changes->empty()) {
+                        if (auto* change = changes->back().getAsObject()) {
+                            if (auto text = change->getString("text")) {
+                                if (auto path = protocol::file_path(uri->str())) {
+                                    auto& contents = open_docs.at(uri->str());
+                                    contents = text->str();
+                                    publish_diagnostics(uri->str(), contents, &*path);
+                                }
                             }
                         }
                     }
                 }
             }
-        } else if(method && *method == "textDocument/completion" && id_val) {
+        } else if (*method == "textDocument/didClose") {
+            if (auto* params = obj->getObject("params")) {
+                if (auto* td = params->getObject("textDocument")) {
+                    if (auto uri = td->getString("uri"); uri && open_docs.erase(uri->str())) {
+                        publish_diagnostics(uri->str(), "", nullptr);
+                    }
+                }
+            }
+        } else if(*method == "textDocument/completion" && id_val) {
             string uri;
             int line = 0;
             int character = 0;
@@ -205,8 +228,8 @@ int run_server() {
                     if(auto u = td->getString("uri")) uri = u->str();
                 }
                 if(auto* pos = params->getObject("position")) {
-                    if(auto l = pos->getInteger("line")) line = static_cast<int>(*l);
-                    if(auto c = pos->getInteger("character")) character = static_cast<int>(*c);
+                    if(auto l = pos->getInteger("line")) line = static_cast<int>(std::clamp<int64_t>(*l, 0, std::numeric_limits<int>::max()));
+                    if(auto c = pos->getInteger("character")) character = static_cast<int>(std::clamp<int64_t>(*c, 0, std::numeric_limits<int>::max()));
                 }
             }
 
@@ -214,7 +237,11 @@ int run_server() {
             if(!uri.empty() && open_docs.contains(uri)) {
                 DiagnosticEngine quiet;
                 Driver driver(quiet);
-                syms = driver.get_completions(uri_to_path(uri), open_docs[uri], line, character);
+                const auto& text = open_docs.at(uri);
+                auto offset = protocol::column_at(protocol::line_at(text, line), character, true);
+                if (auto path = protocol::file_path(uri)) {
+                    syms = driver.get_completions(*path, text, line, static_cast<int>(offset.byte));
+                }
             }
 
             string resp;
@@ -248,10 +275,10 @@ int run_server() {
             });
             os.flush();
             send_message(resp);
+        } else if (id_val) {
+            send_error(id_val, -32601, "Method not found");
         }
     }
-
-    return 0;
 }
 
 }

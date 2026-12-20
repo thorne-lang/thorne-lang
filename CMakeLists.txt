@@ -53,9 +53,12 @@ if(MINGW AND USE_MINGW_DIRECT_LLVM)
     target_link_libraries(lang_core PUBLIC -Wl,--start-group ${LLVM_MINGW_LIBS} -Wl,--end-group)
 else()
     find_package(LLVM REQUIRED CONFIG)
+    if(LLVM_PACKAGE_VERSION VERSION_LESS 19)
+        message(FATAL_ERROR "Thorne requires LLVM 19 or newer (found ${LLVM_PACKAGE_VERSION})")
+    endif()
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} in ${LLVM_DIR}")
 
-    target_include_directories(lang_core PUBLIC ${LLVM_INCLUDE_DIRS})
+    target_include_directories(lang_core SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
     separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
     target_compile_definitions(lang_core PUBLIC ${LLVM_DEFINITIONS_LIST})
 
@@ -73,35 +76,14 @@ else()
     target_link_libraries(lang_core PUBLIC ${LLVM_LIBS})
 endif()
 
-# --- link LLD ---
-if(MINGW AND USE_MINGW_DIRECT_LLVM)
-    set(LLD_WANT_NAMES lldMinGW lldCOFF lldELF lldMachO lldCommon)
-    set(LLD_FOUND_LIBS "")
-    foreach(name ${LLD_WANT_NAMES})
-        find_library(LLD_LIB_${name} NAMES ${name} PATHS "${MINGW_ROOT}/lib" NO_DEFAULT_PATH)
-        if(LLD_LIB_${name})
-            list(APPEND LLD_FOUND_LIBS ${LLD_LIB_${name}})
-        endif()
-    endforeach()
-
-    if(LLD_FOUND_LIBS)
-        message(STATUS "Found MinGW LLD libraries: ${LLD_FOUND_LIBS}")
-        target_compile_definitions(lang_core PUBLIC LANG_HAS_LLD=1)
-        target_link_libraries(lang_core PUBLIC -Wl,--start-group ${LLD_FOUND_LIBS} -Wl,--end-group)
-    endif()
-else()
-    find_package(LLD QUIET CONFIG)
-    if(LLD_FOUND)
-        message(STATUS "Found LLD via CMake config")
-        target_compile_definitions(lang_core PUBLIC LANG_HAS_LLD=1)
-        target_include_directories(lang_core PUBLIC ${LLD_INCLUDE_DIRS})
-        target_link_libraries(lang_core PUBLIC lldMinGW lldCOFF lldELF lldMachO lldCommon)
-    endif()
-endif()
+# Native linking uses the platform's compiler driver to supply its CRT, SDK and system libraries.
 
 # --- executable ---
 add_executable(thc main.cpp)
 target_link_libraries(thc PRIVATE lang_core)
+if(APPLE)
+    target_link_options(thc PRIVATE -Wl,-headerpad_max_install_names)
+endif()
 set_target_properties(thc PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
@@ -117,6 +99,7 @@ endif()
 
 # --- packaging & install rules ---
 install(TARGETS thc RUNTIME DESTINATION bin)
+install(FILES LICENSE THIRD_PARTY_NOTICES DESTINATION .)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/std")
     install(DIRECTORY "${CMAKE_SOURCE_DIR}/std/" DESTINATION std)
@@ -132,6 +115,9 @@ if(WIN32 AND MINGW)
             PRE_EXCLUDE_REGEXES \"api-ms-.*\" \"ext-ms-.*\"
             POST_EXCLUDE_REGEXES \".*[Ss]ystem32.*\"
         )
+        if(_u_deps)
+            message(FATAL_ERROR \"Unresolved runtime dependencies: \${_u_deps}\")
+        endif()
         foreach(_file \${_r_deps})
             file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/bin\" TYPE FILE FILES \"\${_file}\")
         endforeach()

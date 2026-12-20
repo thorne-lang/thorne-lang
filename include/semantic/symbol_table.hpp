@@ -22,6 +22,7 @@ struct VarSymbol {
 // --- Func ---
 struct FuncSymbol {
     std::vector<ast::Type> param_types;
+    std::vector<bool> param_const;
     ast::Type return_type;
     std::size_t required_params = 0;
     bool is_variadic = false;
@@ -66,6 +67,7 @@ public:
 
     void enter_scope(bool is_function = false);
     void exit_scope();
+    bool at_global_scope() const { return scopes.size() == 1; }
 
     bool define_var(const std::string& name, VarSymbol symbol);
     const VarSymbol* lookup_var(const std::string& name) const;

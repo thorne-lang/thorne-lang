@@ -44,7 +44,7 @@ private:
 
     std::string instantiate_struct(const std::string& base_name, const std::vector<ast::Type>& type_args, SourceLocation loc);
     std::string instantiate_func(const std::string& base_name, const std::vector<ast::Type>& type_args, SourceLocation loc);
-    void ensure_method_on_type(const ast::Type& receiver_t, const std::string& method_name, SourceLocation loc);
+    void ensure_method_on_type(const ast::Type& receiver_t, const std::string& method_name);
 
     void infer_type_args(const ast::Type& param_t, const ast::Type& arg_t, TypeSubst& inferred);
     ast::Type guess_expr_type(const ast::Expr& expr);

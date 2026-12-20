@@ -1,0 +1,29 @@
+// Users of the 64-bit Linux/macOS toolchains have 64-bit time_t, long and off_t.
+struct ThornePosixTimespec {
+    int sec;
+    int nsec;
+}
+extern "C" func clock_gettime(i32 id, *ThornePosixTimespec ts) i32;
+extern "C" func nanosleep(*ThornePosixTimespec req, *ThornePosixTimespec rem) i32;
+extern "C" func fseek(*void stream, int offset, i32 origin) i32;
+extern "C" func ftell(*void stream) int;
+
+namespace thorne_posix {
+    func monotonic_ms(i32 clock_id) int {
+        let ThornePosixTimespec ts;
+        if clock_gettime(clock_id, &ts) != 0 { return -1; }
+        return ts.sec * 1000 + ts.nsec / 1000000;
+    }
+
+    func sleep_ms(int ms, *i32 error_code) {
+        if ms <= 0 { return; }
+        let ThornePosixTimespec req = ThornePosixTimespec {
+            sec: ms / 1000, nsec: (ms % 1000) * 1000000
+        };
+        let ThornePosixTimespec rem;
+        while nanosleep(&req, &rem) != 0 {
+            if *error_code != 4 { return; } // EINTR on Linux and Darwin
+            req = rem;
+        }
+    }
+}

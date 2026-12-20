@@ -1,8 +1,8 @@
 load methods;
 
-extern "C" func printf(str fmt, ...) int;
+extern "C" func printf(str fmt, ...) i32;
 extern "C" func malloc(int size) *void;
-extern "C" func getchar() int;
+extern "C" func getchar() i32;
 
 namespace io {
     func print<T>(T val) {
@@ -22,10 +22,11 @@ namespace io {
             printf("%s", prompt);
         }
         let *i8 buf = (*i8)malloc(1024);
+        if buf == null { return ""; }
         let int len = 0;
         while len < 1023 {
-            let int ch = getchar();
-            if ch == -1 || ch == 10 {
+            let i32 ch = getchar();
+            if ch < 0 || ch == 10 {
                 break;
             }
             if ch != 13 {

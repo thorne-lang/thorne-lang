@@ -1,15 +1,14 @@
 load mem;
+load _platform;
 load methods;
 
 extern "C" func fopen(str path, str mode) *void;
-extern "C" func fclose(*void stream) int;
+extern "C" func fclose(*void stream) i32;
 extern "C" func fread(*void ptr, int size, int count, *void stream) int;
 extern "C" func fwrite(*void ptr, int size, int count, *void stream) int;
-extern "C" func fseek(*void stream, int offset, int origin) int;
-extern "C" func ftell(*void stream) int;
-extern "C" func fflush(*void stream) int;
-extern "C" func remove(str path) int;
-extern "C" func rename(str old_path, str new_path) int;
+extern "C" func fflush(*void stream) i32;
+extern "C" func remove(str path) i32;
+extern "C" func rename(str old_path, str new_path) i32;
 
 namespace fs {
     enum SeekOrigin {
@@ -23,7 +22,7 @@ namespace fs {
         bool is_open;
     }
 
-    func seek_code(SeekOrigin origin) int {
+    func seek_code(SeekOrigin origin) i32 {
         switch origin {
             case SeekOrigin::Set { return 0; }
             case SeekOrigin::Cur { return 1; }
@@ -52,12 +51,12 @@ namespace fs {
 
         func seek(int offset, SeekOrigin origin = SeekOrigin::Set) bool {
             if !self.valid() { return false; }
-            return fseek(self.handle, offset, seek_code(origin)) == 0;
+            return thorne_platform::seek(self.handle, offset, seek_code(origin)) == 0;
         }
 
         const func tell() int {
             if !self.valid() { return -1; }
-            return ftell(self.handle);
+            return thorne_platform::tell(self.handle);
         }
 
         func flush() bool {
@@ -85,17 +84,16 @@ namespace fs {
         func read_all() str {
             if !self.valid() { return ""; }
             let int cur = self.tell();
-            fseek(self.handle, 0, seek_code(SeekOrigin::End));
-            let int end_pos = ftell(self.handle);
+            if cur < 0 { return ""; }
+            if !self.seek(0, SeekOrigin::End) { return ""; }
+            let int end_pos = self.tell();
+            if !self.seek(cur, SeekOrigin::Set) { return ""; }
+            if end_pos <= cur { return ""; }
             let int remaining = end_pos - cur;
-            fseek(self.handle, cur, seek_code(SeekOrigin::Set));
-
-            if remaining <= 0 {
-                return "";
-            }
+            if remaining == 9223372036854775807 { return ""; }
             let *i8 buf = (*i8)mem::alloc(remaining + 1);
+            if buf == null { return ""; }
             let int read_n = fread((*void)buf, 1, remaining, self.handle);
-            if read_n < 0 { read_n = 0; }
             buf[read_n] = (i8)0;
             return (str)buf;
         }
@@ -112,7 +110,10 @@ namespace fs {
     func size(str path) int {
         let File f = open(path, "rb");
         if !f.valid() { return -1; }
-        f.seek(0, SeekOrigin::End);
+        if !f.seek(0, SeekOrigin::End) {
+            f.close();
+            return -1;
+        }
         let int sz = f.tell();
         f.close();
         return sz;

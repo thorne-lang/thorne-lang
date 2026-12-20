@@ -5,7 +5,7 @@
 	"version": "1.0.0",
 	"publisher": "gury-dannie",
 	"engines": {
-		"vscode": "^1.75.0"
+		"vscode": "^1.91.0"
 	},
 	"activationEvents": [
 		"onLanguage:thorne"
@@ -44,25 +44,31 @@
 				"thorne.serverPath": {
 					"type": "string",
 					"default": "",
-					"description": "Path to the thc compiler executable"
+					"description": "Absolute path to the Thorne compiler executable on this machine.",
+					"scope": "machine"
 				}
 			}
 		}
 	},
 	"main": "extension.js",
 	"scripts": {
-		"test": "echo \"Error: no test specified\" && exit 1"
+		"test": "node --test test/extension.test.cjs",
+		"package:vsix": "vsce package"
 	},
 	"keywords": [],
 	"author": "",
 	"license": "ISC",
 	"type": "commonjs",
 	"dependencies": {
-		"vscode-languageclient": "^12.0.0"
+		"vscode-languageclient": "12.0.0"
 	},
-	"__metadata": {
-		"installedTimestamp": 1797756657737,
-		"targetPlatform": "undefined",
-		"size": 3157535
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": "limited",
+			"description": "Syntax highlighting works in Restricted Mode. The native Thorne language server starts only in a trusted workspace."
+		}
+	},
+	"devDependencies": {
+		"@vscode/vsce": "4.1.1"
 	}
 }
