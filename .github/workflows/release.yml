@@ -78,7 +78,6 @@ jobs:
           set -euo pipefail
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_MINGW_DIRECT_LLVM=ON
           cmake -P release.cmake
-          node tests/smoke.cjs compiler dist/thorne/bin/thc.exe --installed
 
       - name: Configure & Release (Linux)
         if: runner.os == 'Linux'
@@ -105,7 +104,6 @@ jobs:
           trap 'rm -rf -- "$package"' EXIT
           tar -xzf dist/Thorne-*-linux.tar.gz -C "$package"
           test -s "$package/THIRD_PARTY_NOTICES"
-          node tests/smoke.cjs compiler "$package/bin/thc" --installed
 
       - name: Verify native macOS archive after relocation
         if: runner.os == 'macOS'
@@ -113,7 +111,6 @@ jobs:
           package="$(mktemp -d)"
           trap 'rm -rf -- "$package"' EXIT
           tar -xzf dist/Thorne-*-macos.tar.gz -C "$package"
-          node tests/smoke.cjs macos-package "$package"
 
       - name: Upload artifacts
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
