@@ -365,6 +365,21 @@ void TypeChecker::check_func_decl(ast::FuncDecl& func) {
     loop_depth = prev_loop_depth;
     use_scopes.pop_back();
     symbols.exit_scope();
+
+    if(func.name == "main") {
+        auto is_str_ptr = [](const ast::Type& t) {
+            return t && t->kind == ast::TypeKind::Ptr &&
+                   t->inner && t->inner->kind == ast::TypeKind::Str;
+        };
+
+        bool ok = func.params.empty() ||
+                  (func.params.size() == 1 && is_str_ptr(func.params[0].type)) ||
+                  (func.params.size() == 2 && is_integer(func.params[0].type) && is_str_ptr(func.params[1].type));
+        if(!ok) {
+            error(func.loc, "'main' must take (), (*str argv), or (int argc, *str argv)");
+        }
+    }
+
     current_namespace = prev_ns;
 }
 

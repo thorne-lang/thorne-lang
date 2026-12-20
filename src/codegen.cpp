@@ -198,6 +198,13 @@ void Codegen::declare_func(const ast::FuncDecl& func) {
         meta.default_inits.push_back(param.init.get());
     }
 
+    if(func.name == "main" && !func.params.empty()) {
+        param_types = {
+            llvm::Type::getInt32Ty(context),
+            llvm::PointerType::getUnqual(context)
+        };
+    }
+
     auto* ret_type = meta.sret_type ? builder.getVoidTy() : to_llvm_type(func.return_type);
     auto* func_type = llvm::FunctionType::get(ret_type, param_types, func.is_variadic);
     llvm::Function* fn = module->getFunction(meta.mangled_name);
@@ -231,7 +238,7 @@ void Codegen::gen_func(const ast::FuncDecl& func) {
     locals.clear();
     std::size_t prev_scope_size = scope_path.size();
     std::size_t start = 0;
-    while (true) {
+    while(true) {
         std::size_t pos = func.name.find("::", start);
         if(pos == std::string::npos) {
             scope_path.push_back(func.name.substr(start));
@@ -252,17 +259,46 @@ void Codegen::gen_func(const ast::FuncDecl& func) {
     }
 
     std::size_t arg_offset = it->second.sret_type ? 1 : 0;
-    for(std::size_t i = 0; i < func.params.size(); ++i) {
-        llvm::Argument* arg = llvm_func->getArg(i + arg_offset);
-        const auto& param = func.params[i];
-        arg->setName(param.name);
-        llvm::Type* param_t = to_llvm_type(param.type);
-        llvm::AllocaInst* alloca = create_entry_alloca(llvm_func, param.name, param_t);
-        builder.CreateStore(arg, alloca);
+    if(func.name == "main" && !func.params.empty()) {
+        if(func.params.size() == 1) {
+            const auto& param = func.params[0];
+            llvm::Argument* argv_arg = llvm_func->getArg(1);
+            argv_arg->setName(param.name);
+            llvm::Type* param_t = to_llvm_type(param.type);
+            llvm::AllocaInst* alloca = create_entry_alloca(llvm_func, param.name, param_t);
+            builder.CreateStore(argv_arg, alloca);
+            locals.back()[param.name] = VarSlot{alloca, param_t, false, nullptr};
+        } else if(func.params.size() == 2) {
+            const auto& argc_param = func.params[0];
+            llvm::Argument* argc_arg = llvm_func->getArg(0);
+            argc_arg->setName(argc_param.name);
+            llvm::Type* argc_t = to_llvm_type(argc_param.type);
+            llvm::AllocaInst* argc_alloca = create_entry_alloca(llvm_func, argc_param.name, argc_t);
+            llvm::Value* cast_argc = builder.CreateIntCast(argc_arg, argc_t, true);
+            builder.CreateStore(cast_argc, argc_alloca);
+            locals.back()[argc_param.name] = VarSlot{argc_alloca, argc_t, false, nullptr};
 
-        bool is_ref = param.type && param.type->kind == ast::TypeKind::Ref;
-        llvm::Type* pointee_t = is_ref ? to_llvm_type(param.type->inner) : nullptr;
-        locals.back()[param.name] = VarSlot{alloca, param_t, is_ref, pointee_t};
+            const auto& argv_param = func.params[1];
+            llvm::Argument* argv_arg = llvm_func->getArg(1);
+            argv_arg->setName(argv_param.name);
+            llvm::Type* argv_t = to_llvm_type(argv_param.type);
+            llvm::AllocaInst* argv_alloca = create_entry_alloca(llvm_func, argv_param.name, argv_t);
+            builder.CreateStore(argv_arg, argv_alloca);
+            locals.back()[argv_param.name] = VarSlot{argv_alloca, argv_t, false, nullptr};
+        }
+    } else {
+        for(std::size_t i = 0; i < func.params.size(); ++i) {
+            llvm::Argument* arg = llvm_func->getArg(i + arg_offset);
+            const auto& param = func.params[i];
+            arg->setName(param.name);
+            llvm::Type* param_t = to_llvm_type(param.type);
+            llvm::AllocaInst* alloca = create_entry_alloca(llvm_func, param.name, param_t);
+            builder.CreateStore(arg, alloca);
+
+            bool is_ref = param.type && param.type->kind == ast::TypeKind::Ref;
+            llvm::Type* pointee_t = is_ref ? to_llvm_type(param.type->inner) : nullptr;
+            locals.back()[param.name] = VarSlot{alloca, param_t, is_ref, pointee_t};
+        }
     }
 
     gen_block(func.body, false);

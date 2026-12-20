@@ -1,12 +1,12 @@
 [Setup]
 AppName=Thorne Programming Language
-AppVersion=1.0.0
+AppVersion=1.1.0
 DefaultDirName={localappdata}\Thorne
 DefaultGroupName=Thorne
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
 OutputDir=dist
-OutputBaseFilename=Thorne-Setup-1.0.0
+OutputBaseFilename=Thorne-Setup-1.1.0
 Compression=lzma2
 SolidCompression=yes
 
