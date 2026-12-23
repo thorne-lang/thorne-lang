@@ -1,12 +1,12 @@
 [Setup]
 AppName=Thorne Programming Language
-AppVersion=1.0.0
+AppVersion=1.1.1
 DefaultDirName={localappdata}\Thorne
 DefaultGroupName=Thorne
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
 OutputDir=dist
-OutputBaseFilename=Thorne-Setup-1.0.0
+OutputBaseFilename=Thorne-Setup-1.1.1
 Compression=lzma2
 SolidCompression=yes
 
@@ -26,7 +26,7 @@ Name: "vscode"; Description: "Install Thorne VS Code extension"; Flags: checkedo
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Tasks: addpath; Check: NeedsAddPath('{app}\bin')
 
 [Run]
-Filename: "cmd.exe"; Parameters: "/c code --install-extension ""{app}\vscode\thorne-lang-1.0.0.vsix"""; Flags: runhidden; Tasks: vscode
+Filename: "cmd.exe"; Parameters: "/c code --install-extension ""{app}\vscode\thorne-lang-1.1.1.vsix"""; Flags: runhidden; Tasks: vscode
 
 [Code]
 function NeedsAddPath(Param: string): boolean;
