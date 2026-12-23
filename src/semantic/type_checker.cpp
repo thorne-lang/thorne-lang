@@ -331,6 +331,21 @@ void TypeChecker::check_func_decl(ast::FuncDecl& func) {
     current_return_type = prev_return;
     use_scopes.pop_back();
     symbols.exit_scope();
+
+    if(func.name == "main") {
+        auto is_str_ptr = [](const ast::Type& t) {
+            return t && t->kind == ast::TypeKind::Ptr &&
+                   t->inner && t->inner->kind == ast::TypeKind::Str;
+        };
+
+        bool ok = func.params.empty() ||
+                  (func.params.size() == 1 && is_str_ptr(func.params[0].type)) ||
+                  (func.params.size() == 2 && is_integer(func.params[0].type) && is_str_ptr(func.params[1].type));
+        if(!ok) {
+            error(func.loc, "'main' must take (), (*str argv), or (int argc, *str argv)");
+        }
+    }
+
     current_namespace = prev_ns;
 }
 
@@ -1000,16 +1015,22 @@ ast::Type TypeChecker::check_binary(ast::BinaryExpr& expr) {
 
         case TokenType::EqualEqual:
         case TokenType::BangEqual: {
+            auto is_null_type = [](const ast::Type& t) {
+                return t && t->kind == ast::TypeKind::Ptr &&
+                       (!t->inner || t->inner->kind == ast::TypeKind::Void);
+            };
             bool both_ptrs = (left_type->kind == ast::TypeKind::Ptr && right_type->kind == ast::TypeKind::Ptr);
             bool both_strs = (left_type->kind == ast::TypeKind::Str && right_type->kind == ast::TypeKind::Str);
+            bool str_and_null = (left_type->kind == ast::TypeKind::Str && is_null_type(right_type)) ||
+                                (right_type->kind == ast::TypeKind::Str && is_null_type(left_type));
             bool both_enums = (left_type->kind == ast::TypeKind::Custom &&
                                symbols.lookup_enum(left_type->name) != nullptr &&
                                ast::same_type(left_type, right_type));
-            if(!both_ptrs && !both_strs && !both_enums && !is_numeric(left_type) && !is_bool(left_type) && left_type->kind != ast::TypeKind::Char) {
+            if(!both_ptrs && !both_strs && !str_and_null && !both_enums && !is_numeric(left_type) && !is_bool(left_type) && left_type->kind != ast::TypeKind::Char) {
                 error(expr.loc, "Cannot compare values of type '" + type_name(left_type) + "'");
                 return nullptr;
             }
-            if(!ast::same_type(left_type, right_type) && !is_assignable(left_type, right_type) && !is_assignable(right_type, left_type)) {
+            if(!str_and_null && !ast::same_type(left_type, right_type) && !is_assignable(left_type, right_type) && !is_assignable(right_type, left_type)) {
                 error(expr.loc, "Mismatched types in comparison");
                 return nullptr;
             }

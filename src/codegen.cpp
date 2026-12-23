@@ -161,6 +161,13 @@ void Codegen::declare_func(const ast::FuncDecl& func) {
         meta.default_inits.push_back(param.init.get());
     }
 
+    if(func.name == "main" && !func.params.empty()) {
+        param_types = {
+            llvm::Type::getInt32Ty(context),
+            llvm::PointerType::getUnqual(context)
+        };
+    }
+
     auto* ret_type = meta.sret_type ? builder.getVoidTy() : to_llvm_type(func.return_type);
     auto* func_type = llvm::FunctionType::get(ret_type, param_types, func.is_variadic);
     llvm::Function* fn = llvm::Function::Create(func_type, llvm::Function::ExternalLinkage, meta.mangled_name, module.get());
@@ -746,7 +753,8 @@ llvm::Value* Codegen::gen_binary(const ast::BinaryExpr& expr) {
 
     // String equality / inequality via strcmp
     if((expr.op == TokenType::EqualEqual || expr.op == TokenType::BangEqual) &&
-        expr.left->type && expr.left->type->kind == ast::TypeKind::Str) {
+        expr.left->type && expr.left->type->kind == ast::TypeKind::Str &&
+        expr.right->type && expr.right->type->kind == ast::TypeKind::Str) {
         auto* ptr_ty = llvm::PointerType::getUnqual(context);
         auto* i32_ty = llvm::Type::getInt32Ty(context);
         auto strcmp_fn = module->getOrInsertFunction("strcmp", llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty}, false));
