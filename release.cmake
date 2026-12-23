@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 
-set(VERSION "1.0.0")
+set(VERSION "1.1.1")
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}")
 set(BUILD_DIR "${ROOT}/build")
 set(STAGE_DIR "${ROOT}/dist/thorne")

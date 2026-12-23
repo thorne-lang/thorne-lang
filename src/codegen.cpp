@@ -539,24 +539,64 @@ void Codegen::gen_switch(const ast::SwitchStmt& stmt) {
         if(stmt.cases[i].is_default) default_bb = bb;
     }
 
-    // Collect constant patterns while still in the pre-switch basic block
-    vector<vector<llvm::ConstantInt*>> case_consts(stmt.cases.size());
-    unsigned total_cases = 0;
-    for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
-        if(stmt.cases[i].is_default) continue;
-        for(const auto& pat : stmt.cases[i].patterns) {
-            llvm::Value* pv = gen_expr(*pat);
-            if(auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(pv)) {
-                case_consts[i].push_back(ci);
-                ++total_cases;
+    if(stmt.target->type && stmt.target->type->kind == ast::TypeKind::Str) {
+        auto* ptr_ty = llvm::PointerType::getUnqual(context);
+        auto* i32_ty = llvm::Type::getInt32Ty(context);
+        auto strcmp_fn = module->getOrInsertFunction(
+            "strcmp",
+            llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty}, false)
+        );
+        llvm::Value* zero = llvm::ConstantInt::get(i32_ty, 0);
+
+        struct StrPattern {
+            const ast::Expr* expr;
+            llvm::BasicBlock* target_bb;
+        };
+        vector<StrPattern> flat_pats;
+        for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
+            if(stmt.cases[i].is_default) continue;
+            for(const auto& pat : stmt.cases[i].patterns) {
+                flat_pats.push_back({pat.get(), case_bbs[i]});
             }
         }
-    }
 
-    llvm::SwitchInst* sw = builder.CreateSwitch(cond, default_bb, total_cases);
-    for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
-        for(llvm::ConstantInt* ci : case_consts[i]) {
-            sw->addCase(ci, case_bbs[i]);
+        if(flat_pats.empty()) {
+            builder.CreateBr(default_bb);
+        } else {
+            for(std::size_t p = 0; p < flat_pats.size(); ++p) {
+                llvm::Value* pv = gen_expr(*flat_pats[p].expr);
+                if(!pv) return;
+                llvm::Value* cmp = builder.CreateCall(strcmp_fn, {cond, pv}, "strcmp");
+                llvm::Value* is_eq = builder.CreateICmpEQ(cmp, zero, "streq");
+                llvm::BasicBlock* next_bb = (p + 1 < flat_pats.size())
+                    ? llvm::BasicBlock::Create(context, "sw.next", fn)
+                    : default_bb;
+                builder.CreateCondBr(is_eq, flat_pats[p].target_bb, next_bb);
+                if(p + 1 < flat_pats.size()) {
+                    builder.SetInsertPoint(next_bb);
+                }
+            }
+        }
+    } else {
+        // Collect constant patterns while still in the pre-switch basic block
+        vector<vector<llvm::ConstantInt*>> case_consts(stmt.cases.size());
+        unsigned total_cases = 0;
+        for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
+            if(stmt.cases[i].is_default) continue;
+            for(const auto& pat : stmt.cases[i].patterns) {
+                llvm::Value* pv = gen_expr(*pat);
+                if(auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(pv)) {
+                    case_consts[i].push_back(ci);
+                    ++total_cases;
+                }
+            }
+        }
+
+        llvm::SwitchInst* sw = builder.CreateSwitch(cond, default_bb, total_cases);
+        for(std::size_t i = 0; i < stmt.cases.size(); ++i) {
+            for(llvm::ConstantInt* ci : case_consts[i]) {
+                sw->addCase(ci, case_bbs[i]);
+            }
         }
     }
 

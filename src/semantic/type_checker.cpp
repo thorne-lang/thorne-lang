@@ -584,7 +584,8 @@ void TypeChecker::check_switch(ast::SwitchStmt& stmt) {
     bool is_enum = (target_t->kind == ast::TypeKind::Custom && symbols.lookup_enum(target_t->name) != nullptr);
     bool is_switchable = is_enum || is_integer(target_t) ||
                          target_t->kind == ast::TypeKind::Char ||
-                         target_t->kind == ast::TypeKind::Bool;
+                         target_t->kind == ast::TypeKind::Bool ||
+                         target_t->kind == ast::TypeKind::Str;
     if(!is_switchable) {
         error(stmt.target->loc, "Cannot switch on type '" + type_name(target_t) + "'");
         return;
